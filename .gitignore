@@ -1,0 +1,10 @@
+reports/
+__pycache__/
+*.py[cod]
+*.log
+.venv/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+node_modules/

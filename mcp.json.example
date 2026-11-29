@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "vulnscan": {
+      "command": "python",
+      "args": [
+        "/ABSOLUTE/PATH/TO/vulnscan-agent/mcp/vulnscan/server.py"
+      ],
+      "description": "零依赖漏洞扫描器：端口/HTTP/目录/XSS/SQLi/综合扫描"
+    },
+    "report": {
+      "command": "python",
+      "args": [
+        "/ABSOLUTE/PATH/TO/vulnscan-agent/mcp/report/server.py"
+      ],
+      "description": "报告编写：分析扫描结果、生成中文 Markdown/单文件 HTML 报告"
+    }
+  }
+}
