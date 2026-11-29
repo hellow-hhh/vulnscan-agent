@@ -58,6 +58,8 @@ vulnscan-agent/
 ## 快速开始：图形化控制台
 
 ```bash
+git clone https://github.com/hellow-hhh/vulnscan-agent.git
+cd vulnscan-agent
 python web/server.py --port 8848
 ```
 
