@@ -15,14 +15,19 @@ import socket
 import zlib
 import time
 import http.client
+import ipaddress
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode, quote
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 SERVER_NAME = "vulnscan-mcp"
-SERVER_VERSION = "1.0.0"
-USER_AGENT = "vulnscan-mcp/1.0"
+SERVER_VERSION = "1.1.0"
+USER_AGENT = "vulnscan-mcp/1.1"
 MAX_BODY = 512 * 1024          # 单次读取响应体上限（字节）
 MAX_REDIRECTS = 5
+
+# 默认只允许回环 / 私网目标；需要扫描公网目标时必须显式开启 allow_remote
+ALLOW_REMOTE = os.environ.get("VULNSCAN_ALLOW_REMOTE", "").strip().lower() in (
+    "1", "true", "yes", "on")
 
 
 def log(msg):
@@ -39,13 +44,81 @@ def log(msg):
 # ---------------------------------------------------------------------------
 
 def normalize_url(url):
-    """未带 scheme 的 URL 自动补 http://。"""
+    """校验并规范化 URL：自动补 http://，拒绝空白、非法 scheme / 主机与越界端口。"""
     url = (url or "").strip()
     if not url:
         raise ValueError("URL 不能为空")
+    if re.search(r"\s", url):
+        raise ValueError("URL 不能包含空白字符：%s" % url)
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
         url = "http://" + url
+    parts = urlsplit(url)
+    if (parts.scheme or "").lower() not in ("http", "https"):
+        raise ValueError("仅支持 http / https 目标：%s" % url)
+    host = parts.hostname or ""
+    if not host:
+        raise ValueError("无法解析目标主机，示例：http://127.0.0.1:8080")
+    # IPv6（已被 urlsplit 去掉方括号）与常规域名 / IPv4 分别校验字符集
+    if not (re.match(r"^[A-Za-z0-9._-]+$", host) or re.match(r"^[0-9A-Fa-f:.]+$", host)):
+        raise ValueError("目标主机包含非法字符：%s" % host)
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("目标端口非法或超出范围（1-65535）：%s" % url)
+    if port is not None and not 0 < port < 65536:
+        raise ValueError("目标端口超出范围（1-65535）：%s" % url)
     return url
+
+
+def _extract_host(target):
+    """从完整 URL 或 host:port 形式中提取主机名。"""
+    text = (target or "").strip()
+    if not text:
+        raise ValueError("目标不能为空")
+    if "://" in text:
+        host = urlsplit(text).hostname
+    else:
+        host = urlsplit("//" + text.split("/", 1)[0]).hostname
+    if not host:
+        raise ValueError("无法解析目标主机：%s" % target)
+    return host
+
+
+def _resolve_ip(host):
+    """解析主机到 IP：优先 IPv4，失败时回退 getaddrinfo（兼容 IPv6 字面量）。"""
+    try:
+        return socket.gethostbyname(host)
+    except Exception:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, 0, socket.SOCK_STREAM)
+    except Exception as e:
+        raise ValueError("无法解析主机 %s：%s" % (host, e))
+    if not infos:
+        raise ValueError("无法解析主机 %s" % host)
+    return infos[0][4][0]
+
+
+def assert_target_allowed(target, allow_remote=None):
+    """目标白名单：默认只允许回环 / 私网地址，公网目标需显式开启 allow_remote。
+
+    返回解析到的 IP 地址；主机无法解析时抛 ValueError。
+    """
+    remote = ALLOW_REMOTE if allow_remote is None else bool(allow_remote)
+    host = _extract_host(target)
+    ip_text = _resolve_ip(host)
+    try:
+        ip = ipaddress.ip_address(ip_text)
+    except ValueError:
+        raise ValueError("目标 IP 非法：%s" % ip_text)
+    if remote:
+        return ip_text
+    if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved:
+        return ip_text
+    raise ValueError(
+        "目标 %s（%s）不是回环 / 私网地址，默认拒绝扫描公网目标；"
+        "如已获得明确授权，请显式开启 allow_remote（或设置环境变量 VULNSCAN_ALLOW_REMOTE=1）"
+        % (host, ip_text))
 
 
 def _decode_body(raw, headers):
@@ -269,17 +342,11 @@ def _grab_banner(host, port, timeout):
         return ""
 
 
-def port_scan(host, ports="21,22,80,443,8080,8443,3306,6379,27017", timeout_ms=600):
+def port_scan(host, ports="21,22,80,443,8080,8443,3306,6379,27017", timeout_ms=600,
+              allow_remote=None):
     """TCP connect 扫描，返回开放端口与服务猜测。"""
-    if "://" in host:
-        host = urlsplit(host).hostname or host
-    host = host.strip()
-    if not host:
-        raise ValueError("host 不能为空")
-    try:
-        ip = socket.gethostbyname(host)
-    except Exception as e:
-        raise ValueError("无法解析主机 %s：%s" % (host, e))
+    ip = assert_target_allowed(host, allow_remote)
+    host = _extract_host(host)
     port_list = parse_ports(ports)
     if not port_list:
         raise ValueError("端口列表为空或非法")
@@ -351,9 +418,10 @@ def _audit_cookies(raw_headers):
     return cookies
 
 
-def http_probe(url, timeout_s=8):
+def http_probe(url, timeout_s=8, allow_remote=None):
     """请求 URL，返回状态码、响应头、标题与安全配置审计结果。"""
     timeout_s = max(1, min(int(timeout_s or 8), 60))
+    assert_target_allowed(normalize_url(url), allow_remote)
     r = http_fetch(url, timeout=timeout_s)
     headers = r["headers"]
     audits = []
@@ -369,12 +437,16 @@ def http_probe(url, timeout_s=8):
     cookies = _audit_cookies(r["raw_headers"])
     cookie_issues = []
     for c in cookies:
+        missing = []
         if not c["secure"]:
-            cookie_issues.append("%s 缺少 Secure" % c["name"])
+            missing.append("Secure")
         if not c["httponly"]:
-            cookie_issues.append("%s 缺少 HttpOnly" % c["name"])
+            missing.append("HttpOnly")
         if not c["samesite"]:
-            cookie_issues.append("%s 缺少 SameSite" % c["name"])
+            missing.append("SameSite")
+        if missing:
+            # 同一 Cookie 的多个缺失属性合并为一条，避免重复计分
+            cookie_issues.append("%s 缺少 %s" % (c["name"], "、".join(missing)))
     return {
         "requested_url": r["requested_url"],
         "final_url": r["final_url"],
@@ -422,11 +494,12 @@ DIR_WORDLIST = [
 ]
 
 
-def dir_scan(base_url, timeout_s=6, threads=20):
+def dir_scan(base_url, timeout_s=6, threads=20, allow_remote=None):
     """并发探测常见敏感路径，过滤与基线 404 相似的响应。"""
     timeout_s = max(1, min(int(timeout_s or 6), 60))
     workers = max(1, min(int(threads or 20), 100))
     base_url = normalize_url(base_url)
+    assert_target_allowed(base_url, allow_remote)
     started = time.time()
 
     # 基线：随机不存在路径，用于识别软 404
@@ -509,10 +582,11 @@ def _evidence(text, needle, span=60):
     return re.sub(r"\s+", " ", text[lo:hi]).strip()[:300]
 
 
-def xss_scan(url, params=None, timeout_s=8):
+def xss_scan(url, params=None, timeout_s=8, allow_remote=None):
     """向查询参数注入 XSS payload，检查是否原样未编码回显。"""
     url = normalize_url(url)
     timeout_s = max(1, min(int(timeout_s or 8), 60))
+    assert_target_allowed(url, allow_remote)
     if params:
         names = [p for p in params if p]
     else:
@@ -562,8 +636,8 @@ def xss_scan(url, params=None, timeout_s=8):
             if reflected and encoded_hit:
                 findings.append({
                     "param": pname, "payload": payload, "poc_url": poc,
-                    "risk": "medium",
-                    "reason": "标记被反射但 HTML 已编码，需进一步确认上下文",
+                    "risk": "low",
+                    "reason": "标记被反射但 HTML 已编码，无法直接执行，建议人工确认输出上下文",
                     "evidence": _evidence(body, marker),
                     "status_code": r["status"],
                 })
@@ -584,7 +658,7 @@ def xss_scan(url, params=None, timeout_s=8):
         "finding_count": len(findings),
         "findings": findings,
         "errors": errors[:10],
-        "说明": "risk=high 表示 payload 原样回显（可执行）；medium 表示已编码反射；low 表示仅反射。poc_url 可直接复现。",
+        "说明": "risk=high 表示 payload 原样回显（可执行）；low 表示仅反射或已编码反射（不可直接执行）。poc_url 可直接复现。",
     }
 
 
@@ -628,10 +702,11 @@ def _match_sql_error(text):
     return None, None
 
 
-def sqli_scan(url, params=None, timeout_s=8):
+def sqli_scan(url, params=None, timeout_s=8, allow_remote=None):
     """注入引号类 payload，依据数据库报错特征与引号配对差异判断注入点。"""
     url = normalize_url(url)
     timeout_s = max(1, min(int(timeout_s or 8), 60))
+    assert_target_allowed(url, allow_remote)
     if params:
         names = [p for p in params if p]
     else:
@@ -724,15 +799,16 @@ _LOW_PATH_KW = ["admin", "login", "manager", "console", "phpmyadmin", "pma",
                 "debug", "test.php", "setup.php", "info.php"]
 
 
-def full_scan(url, ports="80,443,8080,8443"):
+def full_scan(url, ports="80,443,8080,8443", allow_remote=None):
     """综合扫描：http_probe + port_scan + dir_scan + xss_scan + sqli_scan。"""
     url = normalize_url(url)
+    assert_target_allowed(url, allow_remote)
     findings, steps = [], {}
     probe = None
 
     # 1) HTTP 探测
     try:
-        probe = http_probe(url)
+        probe = http_probe(url, allow_remote=allow_remote)
         steps["http_probe"] = "ok"
         missing = [a["header"] for a in probe["security_headers_audit"] if not a["present"]]
         if missing:
@@ -745,16 +821,18 @@ def full_scan(url, ports="80,443,8080,8443"):
                              "detail": "Server=%s; X-Powered-By=%s" % (
                                  probe["server"], probe["x_powered_by"]),
                              "evidence": ""})
-        for issue in probe["cookie_issues"]:
+        if probe["cookie_issues"]:
+            # 全部 Cookie 的属性缺失合并为一条发现，避免按缺失属性重复计分
             findings.append({"severity": "medium", "category": "http_probe",
                              "title": "Cookie 安全属性缺失",
-                             "detail": issue, "evidence": ""})
+                             "detail": "；".join(probe["cookie_issues"]), "evidence": ""})
     except Exception as e:
         steps["http_probe"] = "failed: %s" % e
 
     # 2) 端口扫描（辅助信息）
     try:
-        ps = port_scan(urlsplit(url).hostname or url, ports=ports)
+        ps = port_scan(urlsplit(url).hostname or url, ports=ports,
+                       allow_remote=allow_remote)
         steps["port_scan"] = "ok"
         for item in ps["open_ports"]:
             sev = "medium" if item["port"] in _RISKY_PORTS else "info"
@@ -768,7 +846,7 @@ def full_scan(url, ports="80,443,8080,8443"):
 
     # 3) 目录扫描
     try:
-        ds = dir_scan(url)
+        ds = dir_scan(url, allow_remote=allow_remote)
         steps["dir_scan"] = "ok"
         for h in ds["hits"][:40]:
             path_low = h["path"].lower()
@@ -787,23 +865,30 @@ def full_scan(url, ports="80,443,8080,8443"):
 
     # 4) XSS
     try:
-        xs = xss_scan(url)
-        steps["xss_scan"] = "ok"
-        for f in xs["findings"]:
-            findings.append({"severity": f["risk"], "category": "xss_scan",
-                             "title": "参数 %s 存在反射型 XSS 风险" % f["param"],
-                             "detail": f["reason"], "evidence": f["poc_url"]})
+        xs = xss_scan(url, allow_remote=allow_remote)
+        if xs["tested_params"]:
+            steps["xss_scan"] = "ok"
+            for f in xs["findings"]:
+                findings.append({"severity": f["risk"], "category": "xss_scan",
+                                 "title": "参数 %s 存在反射型 XSS 风险" % f["param"],
+                                 "detail": f["reason"], "evidence": f["poc_url"]})
+        else:
+            # URL 无查询参数时没有测试点，不能标记为成功
+            steps["xss_scan"] = "skipped: URL 无查询参数，无可测试注入点"
     except Exception as e:
         steps["xss_scan"] = "failed: %s" % e
 
     # 5) SQL 注入
     try:
-        sq = sqli_scan(url)
-        steps["sqli_scan"] = "ok"
-        for f in sq["findings"]:
-            findings.append({"severity": f["risk"], "category": "sqli_scan",
-                             "title": "参数 %s 疑似 SQL 注入" % f["param"],
-                             "detail": f["reason"], "evidence": f["poc_url"]})
+        sq = sqli_scan(url, allow_remote=allow_remote)
+        if sq["tested_params"]:
+            steps["sqli_scan"] = "ok"
+            for f in sq["findings"]:
+                findings.append({"severity": f["risk"], "category": "sqli_scan",
+                                 "title": "参数 %s 疑似 SQL 注入" % f["param"],
+                                 "detail": f["reason"], "evidence": f["poc_url"]})
+        else:
+            steps["sqli_scan"] = "skipped: URL 无查询参数，无可测试注入点"
     except Exception as e:
         steps["sqli_scan"] = "failed: %s" % e
 
@@ -811,8 +896,13 @@ def full_scan(url, ports="80,443,8080,8443"):
     counts = {"high": 0, "medium": 0, "low": 0, "info": 0}
     for f in findings:
         counts[f["severity"]] = counts.get(f["severity"], 0) + 1
-    return {
+
+    # 目标不可达判定：两个核心步骤（HTTP 探测 / 目录探测）全部失败时整体置为 error
+    core_steps = ("http_probe", "dir_scan")
+    core_failed = all(str(steps.get(k, "")).lower().startswith("failed") for k in core_steps)
+    result = {
         "target": url,
+        "status": "error" if core_failed else "ok",
         "http_summary": None if probe is None else {
             "status_code": probe["status_code"], "final_url": probe["final_url"],
             "title": probe["title"], "server": probe["server"],
@@ -822,8 +912,13 @@ def full_scan(url, ports="80,443,8080,8443"):
         "severity_counts": counts,
         "total_findings": len(findings),
         "findings": findings,
-        "说明": "findings 已按 high>medium>low>info 排序；某一步骤失败会在 steps 中标注 failed，其余步骤继续。",
+        "说明": ("findings 已按 high>medium>low>info 排序；某一步骤失败会在 steps 中标注 failed，"
+                 "无查询参数时标注 skipped；核心步骤全部失败时 status=error。"),
     }
+    if core_failed:
+        result["error"] = "目标不可达或核心步骤全部失败：%s" % "；".join(
+            "%s（%s）" % (k, steps.get(k)) for k in core_steps)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -842,6 +937,9 @@ TOOLS = [
                           "default": "21,22,80,443,8080,8443,3306,6379,27017"},
                 "timeout_ms": {"type": "integer", "description": "单端口连接超时（毫秒）",
                                "default": 600},
+                "allow_remote": {"type": "boolean",
+                                 "description": "允许扫描公网目标（默认仅回环 / 私网）",
+                                 "default": False},
             },
             "required": ["host"],
         },
@@ -854,6 +952,9 @@ TOOLS = [
             "properties": {
                 "url": {"type": "string", "description": "目标 URL（缺少 scheme 时自动补 http://）"},
                 "timeout_s": {"type": "integer", "description": "请求超时（秒）", "default": 8},
+                "allow_remote": {"type": "boolean",
+                                 "description": "允许扫描公网目标（默认仅回环 / 私网）",
+                                 "default": False},
             },
             "required": ["url"],
         },
@@ -867,6 +968,9 @@ TOOLS = [
                 "base_url": {"type": "string", "description": "目标基础 URL"},
                 "timeout_s": {"type": "integer", "description": "单请求超时（秒）", "default": 6},
                 "threads": {"type": "integer", "description": "并发线程数", "default": 20},
+                "allow_remote": {"type": "boolean",
+                                 "description": "允许扫描公网目标（默认仅回环 / 私网）",
+                                 "default": False},
             },
             "required": ["base_url"],
         },
@@ -880,6 +984,9 @@ TOOLS = [
                 "url": {"type": "string", "description": "带查询参数的目标 URL，如 http://t/?q=1"},
                 "params": {"type": "array", "items": {"type": "string"},
                            "description": "要测试的参数名列表，省略则自动提取"},
+                "allow_remote": {"type": "boolean",
+                                 "description": "允许扫描公网目标（默认仅回环 / 私网）",
+                                 "default": False},
             },
             "required": ["url"],
         },
@@ -893,6 +1000,9 @@ TOOLS = [
                 "url": {"type": "string", "description": "带查询参数的目标 URL，如 http://t/?id=1"},
                 "params": {"type": "array", "items": {"type": "string"},
                            "description": "要测试的参数名列表，省略则自动提取"},
+                "allow_remote": {"type": "boolean",
+                                 "description": "允许扫描公网目标（默认仅回环 / 私网）",
+                                 "default": False},
             },
             "required": ["url"],
         },
@@ -906,6 +1016,9 @@ TOOLS = [
                 "url": {"type": "string", "description": "目标 URL"},
                 "ports": {"type": "string", "description": "端口表达式",
                           "default": "80,443,8080,8443"},
+                "allow_remote": {"type": "boolean",
+                                 "description": "允许扫描公网目标（默认仅回环 / 私网）",
+                                 "default": False},
             },
             "required": ["url"],
         },

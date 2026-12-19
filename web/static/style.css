@@ -358,6 +358,28 @@ code {
   padding: 0 7px;
 }
 
+.switch-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 18px;
+  font-size: 12.5px;
+  color: #b7c8e0;
+  cursor: pointer;
+  user-select: none;
+}
+
+.switch-field input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--cyan);
+  cursor: pointer;
+}
+
+.switch-field .label-note {
+  margin-left: 8px;
+}
+
 .input-shell {
   position: relative;
   display: flex;
@@ -1033,6 +1055,12 @@ code {
   background: rgba(255, 77, 94, 0.1);
 }
 
+.tl-item.skipped .tl-node {
+  color: var(--dim);
+  border-color: rgba(120, 140, 170, 0.4);
+  background: rgba(120, 140, 170, 0.08);
+}
+
 .tl-label {
   font-size: 13px;
   color: #b7c8e0;
@@ -1064,6 +1092,7 @@ code {
 .tl-item.running .tl-state { color: var(--cyan); }
 .tl-item.ok .tl-state { color: rgba(46, 230, 168, 0.8); }
 .tl-item.failed .tl-state { color: var(--high); }
+.tl-item.skipped .tl-state { color: var(--dim); }
 
 /* ==========================================================================
    结果区

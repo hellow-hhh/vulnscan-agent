@@ -24,6 +24,8 @@ description: 对已授权目标执行漏洞扫描并生成中文 Markdown/HTML �
 3. 如果目标页面存在查询参数，**直接把带参数的完整 URL 作为扫描目标**，例如：
    `http://demo.testfire.net/search.jsp?query=test`
    否则 `xss_scan` / `sqli_scan` 没有测试点，会得到 0 命中（这是正常现象，不代表没有漏洞）。
+4. 目标地址默认只允许回环 / 私网（`127.0.0.1`、`192.168.x.x` 等）。若目标解析到公网 IP，
+   需要用户明确确认已获授权后，在调用时追加 `"allow_remote": true`，否则工具会直接拒绝并返回错误。
 
 ## 第 2 步：调用 vulnscan 扫描
 
@@ -35,7 +37,10 @@ description: 对已授权目标执行漏洞扫描并生成中文 Markdown/HTML �
 
 处理规则：
 
+- 检查返回的 `status`：为 `error` 表示目标不可达或核心步骤（`http_probe` / `dir_scan`）全部失败，
+  应直接告知用户「目标不可达」并停止后续分析与报告，不得输出「0 命中 = 安全」的结论。
 - 检查返回的 `steps`：某一步骤为 `failed` 时，单独调用对应工具重试一次（`http_probe` / `dir_scan` / `xss_scan` / `sqli_scan`）。
+- 步骤值为 `skipped: ...`（例如 URL 无查询参数）表示**未执行**，报告中要标注为「跳过」，不能写成「通过 / 未发现」。
 - 仍失败的步骤要在报告中如实标注，不得编造该步骤的结论。
 - `full_scan` 的 `xss_scan` 为 0 命中且 URL 带参数时，可单独调用一次 `xss_scan` 复核。
 - 对同一目标避免反复全量扫描，防止触发限流。
@@ -67,7 +72,9 @@ description: 对已授权目标执行漏洞扫描并生成中文 Markdown/HTML �
 
 - 以工具返回的 `files` 绝对路径为准，不要自行猜测文件名。
 - 需要单独渲染页面时用 `render_html`，支持 `theme: "dark"` / `"light"`。
-- 报告目录不存在时会自动创建；仍失败则退回 `D:\pi_workspace\vulnscan-agent\reports` 并告知用户。
+- `output_dir` 只写相对路径（如 `reports`，相对 report MCP 的工作目录），或使用用户明确指定的可写绝对路径；
+  不要在 Skill 或脚本里硬编码某台机器上的固定目录。
+- 报告目录不存在时会自动创建；若仍失败，以工具返回的错误为准，请用户指定一个可写目录，不要猜测或伪造路径。
 
 ## 第 5 步：向用户汇总
 
@@ -84,18 +91,23 @@ description: 对已授权目标执行漏洞扫描并生成中文 Markdown/HTML �
 
 | 现象 | 处理 |
 | --- | --- |
-| `xss_scan` / `sqli_scan` 0 命中 | 目标 URL 可能没有参数，改用带参数的完整 URL 复测 |
+| `xss_scan` / `sqli_scan` 0 命中 | 目标 URL 可能没有参数，改用带参数的完整 URL 复测；`steps` 为 `skipped` 时说明未测试 |
 | 目录扫描很慢或超时 | 站点限流，减少重复扫描，只跑关键单项工具 |
 | `steps` 中出现 failed | 单独重试对应工具，仍失败则在报告中注明 |
+| `full_scan` 返回 `status: error` | 目标不可达或核心步骤全部失败，直接告知用户并停止出报告 |
+| 返回「不是回环 / 私网地址」 | 默认白名单拦截；确认已获授权后加 `"allow_remote": true` 重试，并在回答中说明已开启 |
 | 报告 MCP 未连接 | 提示用户检查 `mcp.json`，不要改用伪造报告 |
 
 ## 示例
 
-用户：扫描 `http://demo.testfire.net/search.jsp?query=test` 并出报告。
+用户：扫描 `http://127.0.0.1:8080/search?q=test` 并出报告。
 
 执行：
 
-1. `full_scan`（url 含 `query=test`）→ 5 个步骤 ok，命中反射型 XSS。
-2. `analyze_findings` → 得到 high 1 / medium 2 / low 4 / info 2 与修复建议。
+1. `full_scan`（url 含 `q=test`）→ `status: ok`，5 个步骤均 ok，命中反射型 XSS。
+2. `analyze_findings` → 得到 high 1 / medium 1 / low 4 / info 2 与修复建议。
 3. `generate_report`（`formats: ["md","html"]`）→ 返回两个文件的绝对路径。
 4. 回复风险总览、XSS PoC 与报告路径。
+
+若目标解析到公网 IP（例如用户提供的演示站点），先确认授权，再在 `full_scan` 参数中加
+`"allow_remote": true`；否则会收到「不是回环 / 私网地址」的拒绝信息。

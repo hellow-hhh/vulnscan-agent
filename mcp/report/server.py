@@ -161,10 +161,11 @@ def _normalize_findings(scan):
 
 
 def _normalize_steps(scan):
-    """规整 steps，输出 (步骤列表, 成功数, 失败数)。支持 dict 与 list 两种形态。"""
+    """规整 steps，输出 (步骤列表, 成功数, 失败数, 跳过数)。支持 dict 与 list 两种形态。"""
     steps = []
     ok = 0
     failed = 0
+    skipped = 0
     raw_steps = scan.get("steps")
     if isinstance(raw_steps, dict):
         # vulnscan 的 full_scan 返回 {"http_probe": "ok", "dir_scan": "failed: ..."}
@@ -182,21 +183,28 @@ def _normalize_steps(scan):
         if isinstance(item, dict):
             name = (_as_text(item.get("step")).strip() or _as_text(item.get("name")).strip()
                     or _as_text(item.get("tool")).strip() or "步骤 %d" % pos)
-            status = _as_text(item.get("status")).strip().lower() or "unknown"
+            raw_status = _as_text(item.get("status")).strip()
             message = _as_text(item.get("message")).strip()
             data = item.get("result") if "result" in item else item.get("data")
         else:
             name = "步骤 %d" % pos
-            status = _as_text(item).strip().lower() or "unknown"
+            raw_status = _as_text(item).strip()
             message = ""
             data = None
+        status = raw_status.lower() or "unknown"
+        if not message and ":" in raw_status:
+            # "failed: 原因" / "skipped: 原因" 拆出状态与备注，便于报告分别展示
+            head, tail = raw_status.split(":", 1)
+            status, message = head.strip().lower(), tail.strip()
         status_key = status.split(":", 1)[0].strip()
         if status_key in _OK_STATUS:
             ok += 1
         elif status_key in _FAIL_STATUS:
             failed += 1
+        elif status_key in ("skipped", "skip", "跳过"):
+            skipped += 1
         steps.append({"step": name, "status": status, "message": message, "data": data})
-    return steps, ok, failed
+    return steps, ok, failed, skipped
 
 
 # ---------------------------------------------------------------------------
@@ -261,11 +269,13 @@ def _risk_level(score):
 # 工具 1：analyze_findings
 # ---------------------------------------------------------------------------
 
-def _build_highlights(counts, total, score, level, prioritized, by_category, steps_ok, steps_failed):
+def _build_highlights(counts, total, score, level, prioritized, by_category,
+                      steps_ok, steps_failed, steps_skipped=0):
     """生成 3-5 条中文关键结论。"""
     highlights = []
     if total <= 0:
-        highlights.append("本次扫描未发现安全问题，共执行 %d 个步骤（失败 %d 个）。" % (steps_ok, steps_failed))
+        highlights.append("本次扫描未发现安全问题，共执行 %d 个步骤（失败 %d 个，跳过 %d 个）。"
+                          % (steps_ok, steps_failed, steps_skipped))
         highlights.append("建议保持定期扫描，并对核心业务接口补充人工逻辑漏洞复核。")
         highlights.append("如目标近期有上线变更，可在变更完成后安排一次复扫以确认风险态势。")
         return highlights[:5]
@@ -280,6 +290,9 @@ def _build_highlights(counts, total, score, level, prioritized, by_category, ste
         highlights.append("问题最集中的类别是 %s（%d 条），可优先按类别制定批量整改方案。" % (top_cat, top_cat_num))
     if steps_failed:
         highlights.append("扫描过程中有 %d 个步骤失败，结论可能不完整，建议排查失败步骤后重新扫描。" % steps_failed)
+    elif steps_skipped:
+        highlights.append("%d 个步骤因缺少可测点被跳过（如 URL 无查询参数），相关结论仅代表已执行步骤。"
+                          % steps_skipped)
     else:
         highlights.append("扫描步骤全部执行成功（共 %d 个），本次结果可直接作为整改依据。" % steps_ok)
     poc_count = sum(1 for f in prioritized if f["severity"] in ("high", "medium") and f["evidence"])
@@ -328,8 +341,9 @@ def analyze_findings(scan_result):
         finding["remediation"] = _remediation_for(finding)
         prioritized.append(finding)
 
-    steps, steps_ok, steps_failed = _normalize_steps(scan)
-    highlights = _build_highlights(counts, total, score, level, prioritized, by_category, steps_ok, steps_failed)
+    steps, steps_ok, steps_failed, steps_skipped = _normalize_steps(scan)
+    highlights = _build_highlights(counts, total, score, level, prioritized, by_category,
+                                   steps_ok, steps_failed, steps_skipped)
 
     return {
         "target": _as_text(scan.get("target")).strip(),
@@ -343,6 +357,7 @@ def analyze_findings(scan_result):
             "by_category": by_category,
             "steps_ok": steps_ok,
             "steps_failed": steps_failed,
+            "steps_skipped": steps_skipped,
             "steps_total": len(steps),
         },
     }
@@ -358,11 +373,12 @@ def _fmt_time(moment):
 
 def _status_label(status):
     text = _as_text(status).strip().lower()
-    if text in _OK_STATUS:
+    key = text.split(":", 1)[0].strip()
+    if key in _OK_STATUS:
         return "成功"
-    if text in _FAIL_STATUS:
+    if key in _FAIL_STATUS:
         return "失败"
-    if text in ("skipped", "skip", "跳过"):
+    if key in ("skipped", "skip", "跳过"):
         return "跳过"
     return text or "未知"
 
@@ -402,7 +418,7 @@ def _build_markdown(scan, analysis, title, now):
     score = _as_int(analysis.get("risk_score"))
     level = _as_text(analysis.get("risk_level")) or "信息"
     total = _as_int(analysis.get("total"))
-    steps, steps_ok, steps_failed = _normalize_steps(scan)
+    steps, steps_ok, steps_failed, steps_skipped = _normalize_steps(scan)
 
     lines = []
     add = lines.append
@@ -420,7 +436,8 @@ def _build_markdown(scan, analysis, title, now):
     add("| 发现总数 | %d |" % total)
     add("| 风险评分 | %d / 100 |" % score)
     add("| 风险等级 | %s |" % _md_cell(level))
-    add("| 步骤情况 | 成功 %d 个 / 失败 %d 个 / 共 %d 个 |" % (steps_ok, steps_failed, len(steps)))
+    add("| 步骤情况 | 成功 %d 个 / 失败 %d 个 / 跳过 %d 个 / 共 %d 个 |"
+        % (steps_ok, steps_failed, steps_skipped, len(steps)))
     add("")
 
     add("## 二、风险总览")
@@ -678,7 +695,7 @@ def _build_report_html(scan, analysis, title, now):
     score = _as_int(analysis.get("risk_score"))
     level = _as_text(analysis.get("risk_level")) or "信息"
     total = _as_int(analysis.get("total"))
-    steps, steps_ok, steps_failed = _normalize_steps(scan)
+    steps, steps_ok, steps_failed, steps_skipped = _normalize_steps(scan)
     category_stats = _as_dict(stats.get("by_category"))
 
     def esc(value):
@@ -727,7 +744,7 @@ def _build_report_html(scan, analysis, title, now):
     if steps:
         add("<table>\n<thead><tr><th>#</th><th>步骤</th><th>状态</th><th>备注</th></tr></thead>\n<tbody>\n")
         for pos, step in enumerate(steps, 1):
-            status = _as_text(step["status"]).strip().lower()
+            status = _as_text(step["status"]).strip().lower().split(":", 1)[0].strip()
             if status in _OK_STATUS:
                 pill = "ok"
             elif status in _FAIL_STATUS:
@@ -740,7 +757,8 @@ def _build_report_html(scan, analysis, title, now):
                 % (pos, esc(step["step"]), pill, esc(_status_label(status)), esc(step["message"]) or "-"))
         add("</tbody>\n</table>\n")
         add('<p class="meta" style="margin-top:12px;color:#7d8eab;font-size:12.5px;">'
-            '成功 %d 个 · 失败 %d 个 · 共 %d 个</p>\n' % (steps_ok, steps_failed, len(steps)))
+            '成功 %d 个 · 失败 %d 个 · 跳过 %d 个 · 共 %d 个</p>\n'
+            % (steps_ok, steps_failed, steps_skipped, len(steps)))
     else:
         add('<p class="empty">本次结果未提供步骤信息。</p>\n')
     add("</section>\n")

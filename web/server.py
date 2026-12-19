@@ -13,10 +13,12 @@
 
 import argparse
 import datetime
+import ipaddress
 import json
 import os
 import queue
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -49,6 +51,11 @@ PROGRESS_STEPS = [
     ("sqli_scan", "SQL 注入检测", 33.0),
 ]
 STEP_LABELS = {key: label for key, label, _ in PROGRESS_STEPS}
+CORE_STEPS = ("http_probe", "dir_scan")   # 全部失败即判定目标不可达
+
+# 默认只允许回环 / 私网目标；公网目标需在请求中显式 allow_remote=true
+ALLOW_REMOTE = os.environ.get("VULNSCAN_ALLOW_REMOTE", "").strip().lower() in (
+    "1", "true", "yes", "on")
 
 # 与 vulnscan MCP 保持一致的严重度判定（用于单项工具重试后合并结果）
 RISKY_PORTS = {21, 23, 445, 1433, 1521, 2375, 3306, 3389, 5432, 5900,
@@ -244,17 +251,33 @@ class MCPClient:
 # 任务管理
 # ---------------------------------------------------------------------------
 
+class ForbiddenTarget(ValueError):
+    """目标不在默认允许范围（回环 / 私网）内。"""
+
+
 def normalize_url(raw):
+    """校验并规范化目标 URL：拒绝空白、非法 scheme / 主机与越界端口。"""
     url = (raw or "").strip()
     if not url:
         raise ValueError("请填写目标地址")
+    if re.search(r"\s", url):
+        raise ValueError("目标地址不能包含空白字符，示例：http://127.0.0.1:8080")
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
         url = "http://" + url
     parts = urlsplit(url)
     if parts.scheme.lower() not in ("http", "https"):
         raise ValueError("仅支持 http / https 目标")
-    if not parts.hostname:
-        raise ValueError("无法解析目标主机")
+    host = parts.hostname or ""
+    if not host:
+        raise ValueError("无法解析目标主机，示例：http://127.0.0.1:8080")
+    if not (re.match(r"^[A-Za-z0-9._-]+$", host) or re.match(r"^[0-9A-Fa-f:.]+$", host)):
+        raise ValueError("目标主机包含非法字符：%s" % host)
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("目标端口非法或超出范围（1-65535）")
+    if port is not None and not 0 < port < 65536:
+        raise ValueError("目标端口超出范围（1-65535）")
     return url
 
 
@@ -266,7 +289,44 @@ def normalize_ports(raw):
         raise ValueError("端口格式不合法，示例：80,443,8080 或 1-1024")
     if not re.search(r"\d", text):
         raise ValueError("端口格式不合法，示例：80,443,8080")
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            if "-" in part:
+                lo, hi = [int(item) for item in part.split("-", 1)]
+            else:
+                lo = hi = int(part)
+        except ValueError:
+            raise ValueError("端口格式不合法：%s" % part)
+        if not (0 < lo < 65536 and 0 < hi < 65536):
+            raise ValueError("端口超出范围（1-65535）：%s" % part)
     return text
+
+
+def check_target_allowed(url, allow_remote):
+    """目标白名单：默认只允许回环 / 私网，公网目标需 allow_remote=True。"""
+    host = urlsplit(url).hostname
+    try:
+        ip_text = socket.gethostbyname(host)
+    except Exception:
+        try:
+            infos = socket.getaddrinfo(host, None, 0, socket.SOCK_STREAM)
+        except Exception as exc:
+            raise ValueError("无法解析目标主机 %s：%s" % (host, exc))
+        if not infos:
+            raise ValueError("无法解析目标主机 %s" % host)
+        ip_text = infos[0][4][0]
+    try:
+        ip = ipaddress.ip_address(ip_text)
+    except ValueError:
+        raise ValueError("目标 IP 非法：%s" % ip_text)
+    if allow_remote or ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved:
+        return ip_text
+    raise ForbiddenTarget(
+        "目标 %s（%s）不是回环 / 私网地址；默认仅允许扫描本机与内网目标，"
+        "如已获得明确授权请勾选「允许公网目标」后重试" % (host, ip_text))
 
 
 def _progress_snapshot():
@@ -280,12 +340,13 @@ def _prune_jobs():
         JOBS.pop(old, None)
 
 
-def create_job(url, ports):
+def create_job(url, ports, allow_remote=False):
     job_id = uuid.uuid4().hex[:12]
     job = {
         "job_id": job_id,
         "url": url,
         "ports": ports,
+        "allow_remote": bool(allow_remote),
         "status": "queued",
         "progress": _progress_snapshot(),
         "scan": None,
@@ -395,6 +456,8 @@ def _apply_real_steps(job_id, steps):
                 item["status"] = "pending"
             elif str(value).lower().startswith("failed"):
                 item["status"] = "failed"
+            elif str(value).lower().startswith("skipped"):
+                item["status"] = "skipped"
             elif str(value).lower().startswith("ok"):
                 item["status"] = "ok"
             else:
@@ -422,9 +485,11 @@ def _findings_from_retry(step, data):
                              "detail": "Server=%s; X-Powered-By=%s" % (
                                  data.get("server") or "", data.get("x_powered_by") or ""),
                              "evidence": ""})
-        for issue in data.get("cookie_issues") or []:
+        issues = data.get("cookie_issues") or []
+        if issues:
+            # 与 full_scan 保持一致：所有 Cookie 的属性缺失合并为一条发现
             findings.append({"severity": "medium", "category": "http_probe",
-                             "title": "Cookie 安全属性缺失", "detail": issue,
+                             "title": "Cookie 安全属性缺失", "detail": "；".join(issues),
                              "evidence": ""})
     elif step == "port_scan":
         for item in data.get("open_ports") or []:
@@ -476,7 +541,7 @@ def _resort_scan(scan):
     return scan
 
 
-def _retry_failed_steps(client, job_id, url, ports, scan):
+def _retry_failed_steps(client, job_id, url, ports, allow_remote, scan):
     """对 failed 的步骤各重试一次单项工具，并合并结果。"""
     steps = scan.get("steps") or {}
     failed = [name for name, value in steps.items()
@@ -493,6 +558,7 @@ def _retry_failed_steps(client, job_id, url, ports, scan):
             args = {"base_url": url}
         else:
             args = {"url": url}
+        args["allow_remote"] = bool(allow_remote)
         log("步骤 %s 失败，重试一次" % name)
         _set_progress_status(job_id, name, "running")
         try:
@@ -503,10 +569,23 @@ def _retry_failed_steps(client, job_id, url, ports, scan):
         found = _findings_from_retry(name, data)
         if found:
             scan.setdefault("findings", []).extend(found)
-        steps[name] = "ok"
-        _set_progress_status(job_id, name, "ok")
+        if name in ("xss_scan", "sqli_scan") and not (data.get("tested_params") or []):
+            steps[name] = "skipped: URL 无查询参数，无可测试注入点"
+        else:
+            steps[name] = "ok"
+        _set_progress_status(job_id, name, steps[name].split(":", 1)[0])
     scan["steps"] = steps
     return _resort_scan(scan)
+
+
+def _core_failure(scan):
+    """核心步骤（HTTP 探测 / 目录探测）全部失败时返回错误说明，否则返回 None。"""
+    steps = scan.get("steps") or {}
+    for name in CORE_STEPS:
+        if not str(steps.get(name) or "").lower().startswith("failed"):
+            return None
+    return "目标不可达或核心步骤全部失败（%s）" % "；".join(
+        "%s: %s" % (name, steps.get(name)) for name in CORE_STEPS)
 
 
 def _report_links(job_id):
@@ -532,14 +611,21 @@ def run_job(job_id):
 
         scan_client = MCPClient(SCAN_MCP, "vulnscan", SCAN_TIMEOUT)
         scan_client.start()
+        allow_remote = bool(job.get("allow_remote"))
         scan = scan_client.call_tool("full_scan",
-                                     {"url": job["url"], "ports": job["ports"]},
+                                     {"url": job["url"], "ports": job["ports"],
+                                      "allow_remote": allow_remote},
                                      timeout=SCAN_TIMEOUT)
         stop_event.set()
-        scan = _retry_failed_steps(scan_client, job_id, job["url"], job["ports"], scan)
+        scan = _retry_failed_steps(scan_client, job_id, job["url"], job["ports"],
+                                   allow_remote, scan)
         _apply_real_steps(job_id, scan.get("steps") or {})
         with LOCK:
             job["scan"] = scan
+        # 目标不可达 / 核心步骤全部失败时整体判定为 error，不再输出「成功但 0 结果」的报告
+        failure = _core_failure(scan)
+        if failure:
+            raise RuntimeError(failure)
 
         with LOCK:
             job["status"] = "analyzing"
@@ -658,6 +744,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_scan()
             else:
                 self._error(404, "接口不存在：%s" % path)
+        except ForbiddenTarget as exc:
+            self._error(403, str(exc))
         except ValueError as exc:
             self._error(400, str(exc))
         except Exception as exc:
@@ -756,9 +844,13 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("请求体必须是 JSON 对象")
         url = normalize_url(payload.get("url"))
         ports = normalize_ports(payload.get("ports"))
-        job_id = create_job(url, ports)
-        log("创建任务 %s → %s（端口 %s）" % (job_id, url, ports))
-        self._send_json(200, {"job_id": job_id, "url": url, "ports": ports})
+        allow_remote = bool(payload.get("allow_remote")) or ALLOW_REMOTE
+        check_target_allowed(url, allow_remote)
+        job_id = create_job(url, ports, allow_remote)
+        log("创建任务 %s → %s（端口 %s，公网目标 %s）" % (
+            job_id, url, ports, "允许" if allow_remote else "拒绝"))
+        self._send_json(200, {"job_id": job_id, "url": url, "ports": ports,
+                              "allow_remote": allow_remote})
 
 
 class Server(ThreadingHTTPServer):

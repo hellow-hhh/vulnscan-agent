@@ -27,7 +27,8 @@
     pending: '等待',
     running: '进行中',
     ok: '完成',
-    failed: '失败'
+    failed: '失败',
+    skipped: '跳过'
   };
 
   var SEV_TEXT = { high: '高危', medium: '中危', low: '低危', info: '信息' };
@@ -284,6 +285,8 @@
           node.appendChild(iconEl('check'));
         } else if (status === 'failed') {
           node.appendChild(iconEl('cross'));
+        } else if (status === 'skipped') {
+          node.textContent = '–';
         } else {
           node.textContent = String(i + 1);
         }
@@ -735,7 +738,11 @@
     requestJSON('/api/scan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: url, ports: dom.ports.value.trim() })
+      body: JSON.stringify({
+        url: url,
+        ports: dom.ports.value.trim(),
+        allow_remote: dom.allowRemote ? dom.allowRemote.checked : false
+      })
     }).then(function (data) {
       state.submitting = false;
       if (!data || !data.job_id) throw new Error('服务未返回任务编号');
@@ -761,6 +768,7 @@
     dom.url = $('target-url');
     dom.urlShell = dom.url.closest('.input-shell');
     dom.ports = $('target-ports');
+    dom.allowRemote = $('allow-remote');
     dom.portChips = $('port-chips');
     dom.scanBtn = $('scan-btn');
     dom.overview = $('overview');
